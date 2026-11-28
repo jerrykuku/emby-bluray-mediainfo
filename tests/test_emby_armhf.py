@@ -108,17 +108,48 @@ def test_emby(endpoint, plugin_version, key):
     before = wait_for(library_ready)
     assert {Path(item["Path"]).name for item in before.values()} == fixtures.keys()
     assert all(not item["MediaSources"][0].get("MediaStreams") for item in before.values())
-    task = plugin_task()
-    assert task["State"] == "Idle"
-    request("ScheduledTasks/Running/" + task["Id"], {})
+    users = request("Users")
+    user = users[0] if users else request("Users/New", {"Name": "DiscFixture"})
 
-    def task_finished():
-        current = plugin_task()
-        result = current.get("LastExecutionResult")
-        return result if current["State"] == "Idle" and result != task.get("LastExecutionResult") else None
+    def detail(item_id):
+        return request(f"Users/{user['Id']}/Items/{item_id}")
 
-    result = wait_for(task_finished)
-    assert result["Status"] == "Completed", result.get("ErrorMessage", result["Status"])
+    def tags(item):
+        return set(item.get("Tags", [])) | {entry["Name"] for entry in item.get("TagItems", [])}
+
+    fixture_ids = {Path(item["Path"]).name: item_id for item_id, item in before.items()}
+    original_tags = {
+        "Fixture Folder (2026)": ["Personal tag", "收藏标签"],
+        "Fixture Image (2026).bluray.iso": ["Personal tag", "UHD-BD"],
+        "Fixture Blu-ray (2026).iso": ["Locked tag"],
+    }
+    original_links = {}
+    for name, names in original_tags.items():
+        item_id = fixture_ids[name]
+        item = detail(item_id)
+        item.pop("TagItems", None)
+        item["Tags"] = names
+        if name == "Fixture Blu-ray (2026).iso":
+            item["LockedFields"] = ["Tags"]
+        request("Items/" + item_id, item)
+        saved = detail(item_id)
+        assert tags(saved) == set(names), name
+        original_links[name] = saved.get("TagItems", [])
+
+    def run_plugin():
+        task = plugin_task()
+        assert task["State"] == "Idle"
+        request("ScheduledTasks/Running/" + task["Id"], {})
+
+        def task_finished():
+            current = plugin_task()
+            result = current.get("LastExecutionResult")
+            return result if current["State"] == "Idle" and result != task.get("LastExecutionResult") else None
+
+        result = wait_for(task_finished)
+        assert result["Status"] == "Completed", result.get("ErrorMessage", result["Status"])
+
+    run_plugin()
 
     after = items()
     assert before.keys() == after.keys()
@@ -147,6 +178,30 @@ def test_emby(endpoint, plugin_version, key):
             assert [chapter["StartPositionTicks"] for chapter in item["Chapters"]] == [0, 10_000_000], name
         assert tracks == expected_tracks, (name, tracks)
         print(f"{name}: {video['Width']}x{video['Height']} {codec} {video['ExtendedVideoType']}, {runtime / 10_000_000:g} s", flush=True)
+
+    expected_disc_tags = {
+        "Fixture Folder (2026)": "Blu-ray",
+        "Fixture HDR10 (2026).bluray.iso": "Ultra HD Blu-ray",
+        "Fixture UHD (2026).ISO": "Ultra HD Blu-ray",
+    }
+
+    def verify_tags():
+        links = {}
+        for name, item_id in fixture_ids.items():
+            item = detail(item_id)
+            expected = set(original_tags.get(name, []))
+            if name in expected_disc_tags:
+                expected.add(expected_disc_tags[name])
+            assert tags(item) == expected, (name, tags(item))
+            links[name] = item.get("TagItems", [])
+            assert all(link in links[name] for link in original_links.get(name, [])), name
+        assert detail(fixture_ids["Fixture Blu-ray (2026).iso"]).get("LockedFields") == ["Tags"]
+        return links
+
+    first_tags = verify_tags()
+    run_plugin()
+    assert verify_tags() == first_tags
+    print("Disc tags persisted in the user item DTO; explicit and locked tags survived a second pass.", flush=True)
 
 
 if __name__ == "__main__":

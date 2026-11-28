@@ -31,7 +31,7 @@ public sealed class ScanTask : IScheduledTask
 
     public string Key => "BluRayMainTitleMediaInfo";
     public string Name => "Fill Blu-ray main title media info";
-    public string Description => "Fills missing Blu-ray streams, HDR, runtime and chapter information.";
+    public string Description => "Fills missing Blu-ray streams, HDR, disc type, runtime and chapter information.";
     public string Category => "Library";
     public IEnumerable<TaskTriggerInfo> GetDefaultTriggers() => Array.Empty<TaskTriggerInfo>();
 
@@ -121,9 +121,18 @@ public sealed class ScanTask : IScheduledTask
         }
 
         bool runtimeChanged = current.RunTimeTicks.GetValueOrDefault() <= 0;
-        if (runtimeChanged)
+        bool tagChanged = false;
+        if (info.DiscTag is { } discTag && current.SupportsTags && !current.IsLocked &&
+            current.LockedFields?.Contains(MetadataFields.Tags) != true &&
+            current.TagItems?.Any(tag => DiscInfo.IsDiscTag(tag.Name)) != true)
         {
+            current.AddTag(discTag);
+            tagChanged = true;
+        }
+        if (runtimeChanged)
             current.RunTimeTicks = info.RuntimeTicks;
+        if (runtimeChanged || tagChanged)
+        {
             library.UpdateItems(new List<BaseItem> { current }, current.GetParent(), ItemUpdateType.MetadataImport,
                 setDateLastSaved: false, saveMetadata: false, metadataRefreshOptions: null, cancellationToken);
         }
@@ -133,7 +142,7 @@ public sealed class ScanTask : IScheduledTask
         bool chaptersChanged = chapters.Count > 0 && repository.GetChapter(current.InternalId, 0, cancellationToken) is null;
         if (chaptersChanged)
             repository.SaveChapters(current.InternalId, chapters);
-        if (streamsChanged || runtimeChanged || chaptersChanged)
+        if (streamsChanged || runtimeChanged || chaptersChanged || tagChanged)
             logger.Info("Filled Blu-ray item {0} from {1:D5}.mpls.", current.InternalId, info.Playlist);
     }
 

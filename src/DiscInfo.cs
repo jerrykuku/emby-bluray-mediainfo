@@ -4,6 +4,24 @@ namespace Emby.BlurayMainTitle;
 
 internal sealed record DiscInfo(int Playlist, long Duration90k, DiscTrack[] Tracks, long[]? Chapters90k)
 {
+    public string? DiscType { get; init; }
+    public string? DiscTag => DiscType switch
+    {
+        "BluRay" => "Blu-ray",
+        "UltraHdBluRay" => "Ultra HD Blu-ray",
+        _ => null
+    };
+
+    // Keep user-supplied disc tiers that Cinema already recognizes.
+    public static bool IsDiscTag(string? tag)
+    {
+        if (string.IsNullOrEmpty(tag))
+            return false;
+        var key = string.Concat(tag.Where(c => c is not (' ' or '-' or '_' or '.' or ':'))).ToLowerInvariant();
+        return key is "bd" or "bluray" or "bluraydisc" or "ultrahdbluray" or "uhdbluray" or "uhdbd"
+            or "dvd" or "dvdvideo" or "hddvd";
+    }
+
     public static long ToTicks(long clockValue) => (long)Math.Round(clockValue * (decimal)TimeSpan.TicksPerSecond / 90_000);
     public long RuntimeTicks => ToTicks(Duration90k);
 
