@@ -42,6 +42,7 @@ def test_sdr(helper, root):
     directory_title = json.loads(run(helper, folder).stdout)
     iso_title = json.loads(run(helper, iso).stdout)
     assert directory_title == iso_title
+    assert iso_title["DiscType"] == "BluRay"
     assert iso_title["Playlist"] == 123
     assert abs(iso_title["Duration90k"] / 90_000 - 8) < 0.1
     assert [(track["Type"], track["Coding"], track["Language"]) for track in iso_title["Tracks"]] == [
@@ -90,6 +91,7 @@ def test_uhd(helper, root):
     def compare_disc(name):
         result = json.loads(run(helper, root / name).stdout)
         assert result == json.loads(run(helper, root / f"{name}.bluray.iso").stdout)
+        assert result["DiscType"] == "UltraHdBluRay"
         return result
 
     hdr = compare_disc("HDR10")
@@ -104,6 +106,41 @@ def test_uhd(helper, root):
         assert dolby["Tracks"][0]["DolbyLayer"] == 1
         assert len(dolby["Tracks"]) == 2, "Dolby enhancement data is not a second user video track"
     return root / "HDR10.bluray.iso"
+
+
+def test_ambiguous_disc_tier(helper, root, scratch):
+    source = root / "HDR10"
+    expected = json.loads(run(helper, source).stdout)
+    del expected["DiscType"]
+
+    # The UHD streams remain intact, even when navigation headers conflict
+    # or when both headers claim a legacy format.
+    for case, changes in (
+        ("mixed-versions", {b"MPLS0300": b"MPLS0200"}),
+        ("legacy-uhd-streams", {b"INDX0300": b"INDX0200", b"MPLS0300": b"MPLS0200"}),
+    ):
+        folder = scratch / case
+        shutil.copytree(source, folder)
+        for path in (folder / "BDMV").rglob("*"):
+            if path.name == "index.bdmv" or path.suffix == ".mpls":
+                data = path.read_bytes()
+                replacement = changes.get(data[:8])
+                if replacement:
+                    path.write_bytes(replacement + data[8:])
+        image = scratch / f"{case}.iso"
+        data = (root / "HDR10.bluray.iso").read_bytes()
+        for old, new in changes.items():
+            assert data.count(old) == 2, "Fixture must include primary and backup navigation headers"
+            data = data.replace(old, new)
+        image.write_bytes(data)
+        assert json.loads(run(helper, folder).stdout) == expected
+        assert json.loads(run(helper, image).stdout) == expected
+
+    # libbluray can still open the disc through its intact backup index.
+    truncated = scratch / "truncated-index"
+    shutil.copytree(source, truncated)
+    (truncated / "BDMV" / "index.bdmv").write_bytes(b"INDX0300")
+    assert json.loads(run(helper, truncated).stdout) == expected
 
 
 def make_fixtures(root, args):
@@ -139,6 +176,7 @@ if __name__ == "__main__":
             make_fixtures(fixtures, args)
         folder, iso = test_sdr(args.helper.resolve(), fixtures)
         hdr_iso = test_uhd(args.helper.resolve(), fixtures)
+        test_ambiguous_disc_tier(args.helper.resolve(), fixtures, Path(directory))
         if args.emby_fixtures:
             args.emby_fixtures.mkdir(parents=True)
             shutil.copytree(folder, args.emby_fixtures / "Fixture Folder (2026)")
@@ -147,4 +185,4 @@ if __name__ == "__main__":
             shutil.copyfile(hdr_iso, args.emby_fixtures / "Fixture UHD (2026).ISO")
             shutil.copyfile(hdr_iso, args.emby_fixtures / "Fixture HDR10 (2026).bluray.iso")
             shutil.copyfile(fixtures / "unreadable.bluray.iso", args.emby_fixtures / "Fixture Unsupported (2026).iso")
-    print("BDMV, Blu-ray ISO, multi-clip runtime, track metadata, HDR and invalid inputs passed.")
+    print("BDMV, Blu-ray ISO, disc tiers, multi-clip runtime, track metadata, HDR and invalid inputs passed.")

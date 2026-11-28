@@ -4,7 +4,14 @@
 #include <string.h>
 
 #include <libbluray/bluray.h>
+#include <libbluray/filesystem.h>
 #include "stream-probe.h"
+
+enum disc_tier {
+    DISC_UNKNOWN,
+    DISC_BLURAY,
+    DISC_UHD_BLURAY,
+};
 
 struct track {
     BLURAY_STREAM_INFO info;
@@ -43,10 +50,47 @@ static int add_tracks(struct track *tracks, const BLURAY_STREAM_INFO *streams,
     return 1;
 }
 
+static enum disc_tier navigation_tier(BLURAY *disc, const char *path, const char *signature)
+{
+    BD_FILE_H *file = bd_open_file_dec(disc, path);
+    if (!file)
+        return DISC_UNKNOWN;
+    uint8_t header[40];
+    int64_t size = file->read(file, header, sizeof(header));
+    file->close(file);
+
+    if (size != (int64_t)sizeof(header) || memcmp(header, signature, 4))
+        return DISC_UNKNOWN;
+    if (!memcmp(header + 4, "0300", 4))
+        return DISC_UHD_BLURAY;
+    if (!memcmp(header + 4, "0100", 4) || !memcmp(header + 4, "0200", 4) ||
+        !memcmp(header + 4, "0240", 4))
+        return DISC_BLURAY;
+    return DISC_UNKNOWN;
+}
+
+static const char *disc_type(BLURAY *disc, uint32_t playlist_id, int uhd_video)
+{
+    /* Index 0300 selects libbluray's UHD player profile. Corroborate it with
+     * the main playlist header through the same directory or UDF filesystem. */
+    enum disc_tier index = navigation_tier(disc, "BDMV/index.bdmv", "INDX");
+    if (index == DISC_UNKNOWN)
+        return NULL;
+    char playlist[32];
+    snprintf(playlist, sizeof(playlist), "BDMV/PLAYLIST/%05" PRIu32 ".mpls", playlist_id);
+    if (index != navigation_tier(disc, playlist, "MPLS"))
+        return NULL;
+    if (index == DISC_UHD_BLURAY)
+        return "UltraHdBluRay";
+    /* An older layout that advertises UHD-era video has conflicting evidence. */
+    return uhd_video ? NULL : "BluRay";
+}
+
 static int print_title(BLURAY *disc, const BLURAY_TITLE_INFO *title)
 {
     struct track tracks[0x1fff] = {0};
     unsigned read_video = 0;
+    int uhd_video = 0;
     for (uint32_t i = 0; i < title->clip_count; i++) {
         const BLURAY_CLIP_INFO *clip = &title->clips[i];
         if (!clip->pkt_count ||
@@ -55,15 +99,24 @@ static int print_title(BLURAY *disc, const BLURAY_TITLE_INFO *title)
             !add_tracks(tracks, clip->pg_streams, clip->pg_stream_count, 's'))
             return 0;
         read_video += clip->video_stream_count;
+        for (unsigned j = 0; j < clip->video_stream_count; j++) {
+            const BLURAY_STREAM_INFO *stream = &clip->video_streams[j];
+            uhd_video |= stream->coding_type == BLURAY_STREAM_TYPE_VIDEO_HEVC ||
+                         stream->format == BLURAY_VIDEO_FORMAT_2160P;
+        }
         if (clip->dv_stream_count && clip->video_stream_count == 1)
             tracks[clip->video_streams[0].pid].has_dolby_layer = 1;
     }
     if (!read_video || !title->duration)
         return 0;
 
+    const char *tier = disc_type(disc, title->playlist, uhd_video);
     struct stream_probe *probe = open_stream_probe(disc, title->playlist);
-    printf("{\"Playlist\":%" PRIu32 ",\"Duration90k\":%" PRIu64 ",\"Chapters90k\":[",
+    printf("{\"Playlist\":%" PRIu32 ",\"Duration90k\":%" PRIu64,
            title->playlist, title->duration);
+    if (tier)
+        printf(",\"DiscType\":\"%s\"", tier);
+    printf(",\"Chapters90k\":[");
     for (uint32_t index = 0; index < title->chapter_count; index++)
         printf("%s%" PRIu64, index ? "," : "", title->chapters[index].start);
     printf("],\"Tracks\":[");
